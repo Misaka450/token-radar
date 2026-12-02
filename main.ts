@@ -90,6 +90,6 @@ writeFileSync(join(outDir, 'dossier.json'), dossier);
 
 process.stdout.write(
   `token radar (${radar.model_version}): ${snapshot.protocols.length} protocols scanned, ${radar.watchlist_size}/${radar.watchlist_size} watchlist covered, ` +
-    `${board.length} pre-token rows (${radar.early_size} early discovery), ${radar.benchmarks.live_comp_count} live DeFi comps\n` +
+    `${board.length} pre-token rows (${radar.early_size} early discovery), ${radar.quarantined_count} quarantined noise, ${radar.benchmarks.live_comp_count} live DeFi comps\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossier.length} bytes)\n`,
 );
