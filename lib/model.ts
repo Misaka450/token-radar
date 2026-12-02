@@ -257,7 +257,38 @@ export interface LiveRow {
   mcap_usd: number;
   mcap_tvl: number;
   change_7d: number | null;
+  listed_at: string | null;
   symbol: string | null;
+}
+
+export interface OtherTradedRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  mcap_usd: number | null;
+  symbol: string | null;
+  gecko_id: string | null;
+  reason: string;
+}
+
+export interface HoldoutVariant {
+  id: string;
+  label: string;
+  geo_med_err: number;
+  med_bias: number;
+  delta_vs_full: number;
+  improves: boolean | null;
+}
+
+export interface HoldoutSummary {
+  n: number;
+  full_geo_med_err: number;
+  full_med_bias: number;
+  terms_improved: number;
+  terms_total: number;
+  variants: HoldoutVariant[];
 }
 
 export interface RadarData {
@@ -267,6 +298,7 @@ export interface RadarData {
   model_version: string;
   config: ModelConfig;
   benchmarks: BenchmarkTable;
+  holdout: HoldoutSummary;
   total_protocols: number;
   watchlist_size: number;
   board_size: number;
@@ -279,6 +311,7 @@ export interface RadarData {
   rows: RadarRow[];
   live_comps: LiveRow[];
   quarantined: QuarantinedRow[];
+  other_traded: OtherTradedRow[];
 }
 
 export class SnapshotError extends Error {
@@ -303,9 +336,9 @@ export const NOISE_PATTERNS = {
     'Decentralized BTC',
     'Staking Pool',
   ]),
-  EXCHANGE_PREFIX:
-    /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini|Robinhood|HTX|KuCoin|Deribit|Bitstamp|Crypto-com|Poloniex|BingX|Indodax|HashKey|OSL)\b/i,
-  WRAPPED_STAKED_NAME: /\b(wrapped|staked|staking|restaking|wbtc|cbeth|steth|usdt0|usdcx)\b/i,
+  EXCHANGE_PREFIX: /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i,
+  WRAPPED_STAKED_NAME: /\b(wrapped|staked|staking|restaking)\b/i,
+  WRAPPED_TICKER_NAME: /\b[a-z]{1,6}(ETH|BTC|USD[A-Z]?)\b/,
   VERSIONED_NAME: /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/,
 };
 
@@ -335,7 +368,7 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Classifies non-watchlist pre-token protocols into an explicit quarantine bucket or null (clean candidate). */
+// Applies snapshot README watchlist rules plus a morphological wrapped-ticker rule (lowercase 1-6 char prefix + uppercase ETH/BTC/USD[A-Z]?); never touches implied value.
 export function classifyNoise(p: SnapshotProtocol, floorUsd: number): NoiseClassification | null {
   const cat = p.category ?? '';
   if (NOISE_PATTERNS.CEX_CATEGORIES.has(cat)) {
@@ -352,6 +385,9 @@ export function classifyNoise(p: SnapshotProtocol, floorUsd: number): NoiseClass
   }
   if (NOISE_PATTERNS.WRAPPED_STAKED_NAME.test(p.name)) {
     return { bucket: 'Wrapped & Staked', rule: 'wrapped/staked-name' };
+  }
+  if (NOISE_PATTERNS.WRAPPED_TICKER_NAME.test(p.name)) {
+    return { bucket: 'Wrapped & Staked', rule: 'wrapped-ticker-pattern' };
   }
   if (NOISE_PATTERNS.VERSIONED_NAME.test(p.name)) {
     return { bucket: 'Versioned Pool', rule: 'versioned-suffix' };
@@ -623,6 +659,64 @@ export function computeImpliedValue(
       est_airdrop_pool_usd: estPool,
       est_yield_per_1k_usd: estYieldPer1k,
     },
+  };
+}
+
+/** Runs Leave-One-Out (LOO) held-out validation & term-retention ablation on live-token DeFi comps. */
+export function backtestHoldout(
+  liveComps: SnapshotProtocol[],
+  pretokenSet: SnapshotProtocol[],
+  asOf: string,
+  cfg: ModelConfig = DEFAULT_CONFIG,
+): HoldoutSummary {
+  const specs: Array<{ id: string; label: string; ablated: boolean; c: ModelConfig }> = [
+    { id: 'full', label: 'Full model (peer × growth × maturity × chain)', ablated: false, c: cfg },
+    { id: 'no_growth', label: 'Drop 7d growth term', ablated: true, c: { ...cfg, growth_weight: 0 } },
+    { id: 'no_maturity', label: 'Drop age maturity term', ablated: true, c: { ...cfg, maturity_floor: 1, maturity_range: 0 } },
+    { id: 'no_chain', label: 'Drop multi-chain term', ablated: true, c: { ...cfg, chain_weight: 0 } },
+    {
+      id: 'peer_only',
+      label: 'Peer multiple only (drop all 3)',
+      ablated: false,
+      c: { ...cfg, growth_weight: 0, maturity_floor: 1, maturity_range: 0, chain_weight: 0 },
+    },
+  ];
+  const absLogs: number[][] = specs.map(() => []);
+  const signedLogs: number[][] = specs.map(() => []);
+  for (let i = 0; i < liveComps.length; i++) {
+    const target = liveComps[i]!;
+    const train = liveComps.filter((_, j) => j !== i);
+    const bench = derivePeerBenchmarks(train, pretokenSet, asOf, cfg);
+    const actual = target.mcap_usd!;
+    for (let s = 0; s < specs.length; s++) {
+      const pred = computeImpliedValue(target, asOf, bench, specs[s]!.c).implied;
+      const lr = Math.log(pred / actual);
+      absLogs[s]!.push(Math.abs(lr));
+      signedLogs[s]!.push(lr);
+    }
+  }
+  const fullErr = round4(Math.exp(quantile(absLogs[0]!, 0.5) ?? 0));
+  const fullBias = round4(Math.exp(quantile(signedLogs[0]!, 0.5) ?? 0));
+  const variants: HoldoutVariant[] = specs.map((sp, s) => {
+    const geoErr = round4(Math.exp(quantile(absLogs[s]!, 0.5) ?? 0));
+    const bias = round4(Math.exp(quantile(signedLogs[s]!, 0.5) ?? 0));
+    return {
+      id: sp.id,
+      label: sp.label,
+      geo_med_err: geoErr,
+      med_bias: bias,
+      delta_vs_full: round4(geoErr - fullErr),
+      improves: sp.ablated ? geoErr > fullErr : null,
+    };
+  });
+  const termsImproved = variants.filter((v) => v.improves === true).length;
+  return {
+    n: liveComps.length,
+    full_geo_med_err: fullErr,
+    full_med_bias: fullBias,
+    terms_improved: termsImproved,
+    terms_total: 3,
+    variants,
   };
 }
 
@@ -1194,8 +1288,37 @@ export function buildRadar(
     mcap_usd: p.mcap_usd!,
     mcap_tvl: round4(p.mcap_usd! / p.tvl_usd),
     change_7d: p.change_7d,
+    listed_at: p.listed_at,
     symbol: p.symbol,
   }));
+
+  const liveCompSlugs = new Set(liveCompProtos.map((p) => p.slug));
+  const other_traded: OtherTradedRow[] = snapshot.protocols
+    .filter((p) => !isPreToken(p) && !liveCompSlugs.has(p.slug))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .map((p) => {
+      const cat = p.category ?? '';
+      const reason = NOISE_PATTERNS.CEX_CATEGORIES.has(cat)
+        ? 'excluded:CEX'
+        : NOISE_PATTERNS.BRIDGE_CATEGORIES.has(cat) || NOISE_PATTERNS.WRAPPED_STAKED_CATEGORIES.has(cat)
+          ? `excluded:${cat}`
+          : p.mcap_usd === null || p.mcap_usd <= 0
+            ? 'token-recorded (no mcap)'
+            : 'excluded:other';
+      return {
+        slug: p.slug,
+        name: p.name,
+        category: p.category,
+        chains: p.chains,
+        tvl_usd: p.tvl_usd,
+        mcap_usd: p.mcap_usd,
+        symbol: p.symbol,
+        gecko_id: p.gecko_id,
+        reason,
+      };
+    });
+
+  const holdout = backtestHoldout(liveCompProtos, chosenProtos, snapshot.as_of, cfg);
 
   const quarantineBuckets: Record<string, number> = {};
   for (const q of quarantined) {
@@ -1214,6 +1337,7 @@ export function buildRadar(
     model_version: MODEL_VERSION,
     config: cfg,
     benchmarks,
+    holdout,
     total_protocols: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -1226,6 +1350,7 @@ export function buildRadar(
     rows,
     live_comps,
     quarantined,
+    other_traded,
   };
 
   return { board, radar };
