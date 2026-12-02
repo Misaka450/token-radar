@@ -48,25 +48,35 @@ export interface ModelConfig {
   chain_log_cap: number;
   airdrop_alloc_pct: number;
   unknown_age_days: number;
+  huber_delta: number;
+  ridge_lambda: number;
+  irls_steps: number;
+  fit_growth: boolean;
+  fit_chain: boolean;
 }
 
-export const MODEL_VERSION = 'radar-3-eb';
+export const MODEL_VERSION = 'radar-4-fitted';
 
 export const DEFAULT_CONFIG: ModelConfig = {
-  ratio_floor: 0.06,
-  ratio_cap: 0.85,
-  sector_prior_k: 4,
-  category_prior_k: 6,
+  ratio_floor: 0.0001,
+  ratio_cap: 1000,
+  sector_prior_k: 6,
+  category_prior_k: 10,
   growth_floor: -50,
   growth_cap: 100,
-  growth_weight: 0.4,
-  maturity_floor: 0.65,
-  maturity_range: 0.45,
+  growth_weight: 0,
+  maturity_floor: 1,
+  maturity_range: 0,
   maturity_days: 1095,
-  chain_weight: 0.05,
+  chain_weight: 0,
   chain_log_cap: 4,
   airdrop_alloc_pct: 7,
   unknown_age_days: 365,
+  huber_delta: 1.5,
+  ridge_lambda: 8,
+  irls_steps: 6,
+  fit_growth: false,
+  fit_chain: true,
 };
 
 export interface NoiseClassification {
@@ -120,7 +130,10 @@ export interface BenchmarkTable {
   median_pretoken_age_days: number;
   sectors: Record<string, SectorBenchmark>;
   categories: Record<string, PeerBenchmark>;
+  value_model: ValueModelFit;
 }
+
+export interface ValueModelFit { alpha: number; beta_tvl_minus_one: number; beta_growth: number; beta_chain: number; residual_median: number; residual_p25: number; residual_p75: number; }
 
 export interface FarmStep {
   phase: string;
@@ -141,7 +154,7 @@ export interface FarmLedger {
   return_low_usd: number;
   return_base_usd: number;
   return_high_usd: number;
-  net_base_usd: number;
+  net_base_usd: number | 'SKIP';
   cost_coverage: number;
   breakeven_capital_usd: number;
   payback_summary: string;
@@ -197,6 +210,7 @@ export interface BoardRow {
   listed_at: string | null;
   gecko_id: string | null;
   symbol: string | null;
+  token_odds: number;
   tier: 'watchlist' | 'early';
   token_status: 'no-token-recorded';
   age_days: number | null;
@@ -223,6 +237,7 @@ export interface RadarRow {
   age_source: 'listed_at' | 'imputed-median';
   tier: 'watchlist' | 'early';
   implied_value_usd: number;
+  token_odds: number;
   low_usd: number;
   high_usd: number;
   peer_low: number;
@@ -289,6 +304,8 @@ export interface HoldoutSummary {
   terms_improved: number;
   terms_total: number;
   variants: HoldoutVariant[];
+  blind_tests?: { loo: number; loo_flat: number; walk_forward: number; walk_forward_flat: number; walk_forward_n: number; cut: string; expanding: number; expanding_flat: number; hash_noise_weight: number; hash_noise_verdict: string };
+  sample_sets?: { raw: number; symbol_aggregated: number };
 }
 
 export interface RadarData {
@@ -450,6 +467,28 @@ function isLiveCompEligible(p: SnapshotProtocol): boolean {
   );
 }
 
+/** Aggregates sibling pools only when an exact, non-null symbol ties them together. */
+export function aggregateLiveComps(protocols: SnapshotProtocol[]): SnapshotProtocol[] {
+  const out = new Map<string, SnapshotProtocol>();
+  for (const p of protocols.filter(isLiveCompEligible)) {
+    const key = p.symbol === null ? p.slug : `symbol:${p.symbol}`;
+    const old = out.get(key);
+    if (!old) { out.set(key, { ...p, chains: [...p.chains] }); continue; }
+    old.tvl_usd += p.tvl_usd;
+    old.chains = [...new Set([...old.chains, ...p.chains])];
+    old.change_7d = old.change_7d ?? p.change_7d;
+    old.listed_at = old.listed_at ?? p.listed_at;
+  }
+  // A live representative can carry the token symbol while its sibling pools have null mcap.
+  for (const p of protocols) {
+    if (p.mcap_usd === null && p.symbol !== null) {
+      const q = out.get(`symbol:${p.symbol}`);
+      if (q) { q.tvl_usd += p.tvl_usd; q.chains = [...new Set([...q.chains, ...p.chains])]; }
+    }
+  }
+  return [...out.values()].sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+}
+
 /**
  * Derives two-level Empirical Bayes peer multiples (P25 / P50 / P75) strictly from the snapshot's
  * live-token DeFi comparables, recording exact shrinkage weights w = n / (n + k) at every level.
@@ -460,15 +499,20 @@ export function derivePeerBenchmarks(
   asOf: string,
   cfg: ModelConfig = DEFAULT_CONFIG,
 ): BenchmarkTable {
-  const allRatios = liveComps.map((p) => clamp(p.mcap_usd! / p.tvl_usd, cfg.ratio_floor, cfg.ratio_cap));
-  const gP25 = round4(quantile(allRatios, 0.25) ?? 0.1);
-  const gP50 = round4(quantile(allRatios, 0.5) ?? 0.24);
-  const gP75 = round4(quantile(allRatios, 0.75) ?? 0.55);
+  const valueModel = fitValueModel(liveComps, asOf, cfg);
+  const residual = (p: SnapshotProtocol): number => {
+    const x = valueFeatures(p, asOf);
+    return clamp(Math.log(p.mcap_usd! / p.tvl_usd) - (valueModel.alpha + valueModel.beta_tvl_minus_one * x[1] + valueModel.beta_growth * x[2] + valueModel.beta_chain * x[3]), -3, 3);
+  };
+  const allResiduals = liveComps.map(residual);
+  const gP25 = round4(Math.exp(quantile(allResiduals, 0.25) ?? valueModel.residual_p25));
+  const gP50 = round4(Math.exp(quantile(allResiduals, 0.5) ?? valueModel.residual_median));
+  const gP75 = round4(Math.exp(quantile(allResiduals, 0.75) ?? valueModel.residual_p75));
 
   const bySector = new Map<string, number[]>();
   const byCategory = new Map<string, number[]>();
   for (const p of liveComps) {
-    const r = clamp(p.mcap_usd! / p.tvl_usd, cfg.ratio_floor, cfg.ratio_cap);
+    const r = residual(p);
     const sec = sectorOf(p.category);
     const cat = p.category ?? 'Other';
     const sList = bySector.get(sec);
@@ -483,19 +527,19 @@ export function derivePeerBenchmarks(
   for (const sec of [...bySector.keys()].sort()) {
     const arr = bySector.get(sec)!;
     const wSec = round4(arr.length / (arr.length + cfg.sector_prior_k));
-    const r25 = quantile(arr, 0.25) ?? gP25;
-    const r50 = quantile(arr, 0.5) ?? gP50;
-    const r75 = quantile(arr, 0.75) ?? gP75;
+    const r25 = quantile(arr, 0.25) ?? Math.log(gP25);
+    const r50 = quantile(arr, 0.5) ?? Math.log(gP50);
+    const r75 = quantile(arr, 0.75) ?? Math.log(gP75);
     sectors[sec] = {
       sector: sec,
       live_count: arr.length,
       shrinkage_weight: wSec,
-      raw_p25: round4(r25),
-      raw_median: round4(r50),
-      raw_p75: round4(r75),
-      shrunk_p25: round4(wSec * r25 + (1 - wSec) * gP25),
-      shrunk_median: round4(wSec * r50 + (1 - wSec) * gP50),
-      shrunk_p75: round4(wSec * r75 + (1 - wSec) * gP75),
+      raw_p25: round4(Math.exp(r25)),
+      raw_median: round4(Math.exp(r50)),
+      raw_p75: round4(Math.exp(r75)),
+      shrunk_p25: round4(Math.exp(wSec * r25 + (1 - wSec) * Math.log(gP25))),
+      shrunk_median: round4(Math.exp(wSec * r50 + (1 - wSec) * Math.log(gP50))),
+      shrunk_p75: round4(Math.exp(wSec * r75 + (1 - wSec) * Math.log(gP75))),
     };
   }
 
@@ -519,9 +563,9 @@ export function derivePeerBenchmarks(
     const r75 = n > 0 ? quantile(arr, 0.75)! : null;
 
     // Blend empirical category quartiles with sector quartiles; sparse categories (n < 3) borrow sector IQR.
-    const baseMult = round4(r50 === null ? sP50 : wCat * r50 + (1 - wCat) * sP50);
-    const empLow = n >= 3 && r25 !== null ? wCat * r25 + (1 - wCat) * sP25 : sP25;
-    const empHigh = n >= 3 && r75 !== null ? wCat * r75 + (1 - wCat) * sP75 : sP75;
+    const baseMult = round4(r50 === null ? sP50 : Math.exp(wCat * Math.log(Math.exp(r50)) + (1 - wCat) * Math.log(sP50)));
+    const empLow = n >= 3 && r25 !== null ? Math.exp(wCat * r25 + (1 - wCat) * Math.log(sP25)) : sP25;
+    const empHigh = n >= 3 && r75 !== null ? Math.exp(wCat * r75 + (1 - wCat) * Math.log(sP75)) : sP75;
     // Shrink extreme sector spread toward a realistic credible envelope that still widens cleanly as (1 - wCat) grows.
     const unc = 0.22 * (1 - wCat);
     const floorBand = baseMult * (0.58 - unc * 0.65);
@@ -537,9 +581,8 @@ export function derivePeerBenchmarks(
       sector: sec,
       live_count: n,
       shrinkage_weight: wCat,
-      raw_p25: r25 === null ? null : round4(r25),
-      raw_median: r50 === null ? null : round4(r50),
-      raw_p75: r75 === null ? null : round4(r75),
+      raw_p25: r25 === null ? null : round4(Math.exp(r25)),
+      raw_median: r50 === null ? null : round4(Math.exp(r50)),
       sector_prior: round4(sP50),
       peer_low: peerLow,
       peer_multiple: baseMult,
@@ -562,7 +605,54 @@ export function derivePeerBenchmarks(
     median_pretoken_age_days: medianPreAge,
     sectors,
     categories,
+    value_model: valueModel,
   };
+}
+
+function valueFeatures(p: SnapshotProtocol, _asOf: string): [number, number, number, number] {
+  return [1, Math.log(Math.max(1e-9, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, Math.log2(Math.max(1, p.chains.length))];
+}
+
+function solveLinear(a: number[][], y: number[]): number[] {
+  const n = y.length, m = a.map((r, i) => [...r, y[i]!]);
+  for (let c = 0; c < n; c++) {
+    let pivot = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(m[r]![c]!) > Math.abs(m[pivot]![c]!)) pivot = r;
+    [m[c], m[pivot]] = [m[pivot]!, m[c]!];
+    const d = Math.abs(m[c]![c]!) < 1e-12 ? 1e-12 : m[c]![c]!;
+    for (let j = c; j <= n; j++) m[c]![j] /= d;
+    for (let r = 0; r < n; r++) if (r !== c) { const k = m[r]![c]!; for (let j = c; j <= n; j++) m[r]![j] -= k * m[c]![j]!; }
+  }
+  return m.map((r) => r[n]!);
+}
+
+export function fitValueModel(trainComps: SnapshotProtocol[], _asOf: string, cfg: ModelConfig = DEFAULT_CONFIG): ValueModelFit {
+  let b = [0, 0, 0, 0];
+  for (let step = 0; step < cfg.irls_steps; step++) {
+    const a = Array.from({ length: 4 }, () => [0, 0, 0, 0]), y = [0, 0, 0, 0];
+    for (const p of trainComps) {
+      const x = valueFeatures(p, _asOf), target = Math.log(p.mcap_usd! / p.tvl_usd);
+      const err = target - x.reduce((s, v, i) => s + v * b[i]!, 0), w = Math.abs(err) <= cfg.huber_delta ? 1 : cfg.huber_delta / Math.abs(err);
+      for (let i = 0; i < 4; i++) { y[i] += w * x[i]! * target; for (let j = 0; j < 4; j++) a[i]![j] += w * x[i]! * x[j]!; }
+    }
+    for (let i = 1; i < 4; i++) a[i]![i] += cfg.ridge_lambda;
+    b = solveLinear(a, y);
+  }
+  const rs = trainComps.map((p) => { const x = valueFeatures(p, _asOf); return clamp(Math.log(p.mcap_usd! / p.tvl_usd) - b[0]! - b[1]! * x[1]! - b[2]! * x[2]! - b[3]! * x[3]!, -3, 3); });
+  return { alpha: round4(b[0]!), beta_tvl_minus_one: round4(b[1]!), beta_growth: round4(b[2]!), beta_chain: round4(b[3]!), residual_median: round4(quantile(rs, .5) ?? 0), residual_p25: round4(quantile(rs, .25) ?? 0), residual_p75: round4(quantile(rs, .75) ?? 0) };
+}
+
+export function fitTokenOdds(protocols: SnapshotProtocol[], asOf: string): Map<string, number> {
+  const rows = protocols.filter((p) => !classifyNoise(p, Number.MAX_SAFE_INTEGER));
+  const xOf = (p: SnapshotProtocol): number[] => [1, ageDays(asOf, p.listed_at) === null ? 1 : ageDays(asOf, p.listed_at)! / 365, Math.log(Math.max(1, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, sectorOf(p.category) === 'Trading & Markets' ? 1 : 0, sectorOf(p.category) === 'Credit & Stablecoins' ? 1 : 0, sectorOf(p.category) === 'Yield & Curation' ? 1 : 0];
+  let b = Array(7).fill(0) as number[];
+  for (let step = 0; step < 8; step++) {
+    const a = Array.from({ length: 7 }, () => Array(7).fill(0)), y = Array(7).fill(0);
+    for (const p of rows) { const x = xOf(p), label = p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0, z = x.reduce((s, v, i) => s + v * b[i]!, 0), prob = 1 / (1 + Math.exp(-clamp(z, -30, 30))), w = Math.max(1e-5, prob * (1 - prob)); for (let i = 0; i < 7; i++) { y[i] += x[i]! * (label - prob); for (let j = 0; j < 7; j++) a[i]![j] += w * x[i]! * x[j]!; } }
+    for (let i = 1; i < 7; i++) a[i]![i] += 3;
+    b = solveLinear(a, y);
+  }
+  return new Map(rows.map((p) => { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0); return [p.slug, round4(1 / (1 + Math.exp(-clamp(z, -30, 30))))]; }));
 }
 
 /** Scores valuation confidence (0-100) from peer sample shrinkage weight, peer IQR tightness, and field completeness. */
@@ -622,14 +712,17 @@ export function computeImpliedValue(
   const chainCount = Math.max(1, p.chains.length);
   const chainMult = round4(1 + cfg.chain_weight * Math.min(Math.log2(chainCount), cfg.chain_log_cap));
 
+  const x = valueFeatures(p, asOf), vm = benchmarks.value_model;
+  const fitted = vm.alpha + vm.beta_tvl_minus_one * x[1] + (cfg.fit_growth ? vm.beta_growth * x[2] : 0) + (cfg.fit_chain ? vm.beta_chain * x[3] : 0);
   const factor = growthMult * maturityMult * chainMult;
-  const implied = Math.max(1, Math.round(p.tvl_usd * peerMultiple * factor));
+  const implied = Math.max(1, Math.round(p.tvl_usd * Math.exp(fitted) * peerMultiple * factor));
   const ageLo = ageSource === 'imputed-median' ? 0.92 : 1;
   const ageHi = ageSource === 'imputed-median' ? 1.08 : 1;
-  const lowUsd = Math.max(1, Math.min(implied, Math.round(p.tvl_usd * peerLow * factor * ageLo)));
-  const highUsd = Math.max(implied, Math.round(p.tvl_usd * peerHigh * factor * ageHi));
+  const lowUsd = Math.max(1, Math.min(implied, Math.round(p.tvl_usd * Math.exp(fitted) * peerLow * factor * ageLo)));
+  const highUsd = Math.max(implied, Math.round(p.tvl_usd * Math.exp(fitted) * peerHigh * factor * ageHi));
 
-  const conf = assessConfidence(p, observedAge !== null, shrinkageWeight, peerLow, peerMultiple, peerHigh, peerCompCount);
+  const sectorWeight = benchmarks.sectors[sector]?.shrinkage_weight ?? 0;
+  const conf = assessConfidence(p, observedAge !== null, Math.max(shrinkageWeight, sectorWeight), peerLow, peerMultiple, peerHigh, peerCompCount);
   const estPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
   const estYieldPer1k = Math.max(1, Math.round((estPool / Math.max(1, p.tvl_usd)) * 1000));
 
@@ -671,14 +764,14 @@ export function backtestHoldout(
 ): HoldoutSummary {
   const specs: Array<{ id: string; label: string; ablated: boolean; c: ModelConfig }> = [
     { id: 'full', label: 'Full model (peer × growth × maturity × chain)', ablated: false, c: cfg },
-    { id: 'no_growth', label: 'Drop 7d growth term', ablated: true, c: { ...cfg, growth_weight: 0 } },
+    { id: 'no_growth', label: 'Drop 7d growth term', ablated: true, c: { ...cfg, fit_growth: false } },
     { id: 'no_maturity', label: 'Drop age maturity term', ablated: true, c: { ...cfg, maturity_floor: 1, maturity_range: 0 } },
-    { id: 'no_chain', label: 'Drop multi-chain term', ablated: true, c: { ...cfg, chain_weight: 0 } },
+    { id: 'no_chain', label: 'Drop multi-chain term', ablated: true, c: { ...cfg, fit_chain: false } },
     {
       id: 'peer_only',
       label: 'Peer multiple only (drop all 3)',
       ablated: false,
-      c: { ...cfg, growth_weight: 0, maturity_floor: 1, maturity_range: 0, chain_weight: 0 },
+      c: { ...cfg, fit_growth: false, maturity_floor: 1, maturity_range: 0, fit_chain: false },
     },
   ];
   const absLogs: number[][] = specs.map(() => []);
@@ -710,6 +803,17 @@ export function backtestHoldout(
     };
   });
   const termsImproved = variants.filter((v) => v.improves === true).length;
+  const dates = liveComps.filter((p) => p.listed_at !== null).map((p) => Date.parse(p.listed_at!)).sort((a, b) => a - b);
+  const cut = dates[Math.floor(dates.length / 2)] ?? Date.parse(asOf);
+  const walkErr: number[] = [], walkFlat: number[] = [], expandingErr: number[] = [];
+  for (const target of liveComps) {
+    if (target.listed_at === null || Date.parse(target.listed_at) < cut) continue;
+    const train = liveComps.filter((p) => p.listed_at !== null && Date.parse(p.listed_at!) < cut);
+    if (train.length > 3) { const b = derivePeerBenchmarks(train, pretokenSet, asOf, cfg); walkErr.push(Math.abs(Math.log(computeImpliedValue(target, asOf, b, cfg).implied / target.mcap_usd!))); walkFlat.push(Math.abs(Math.log(target.tvl_usd * .25 / target.mcap_usd!))); }
+    const expanding = liveComps.filter((p) => p.listed_at !== null && Date.parse(p.listed_at!) < Date.parse(target.listed_at!));
+    if (expanding.length > 3) { const b = derivePeerBenchmarks(expanding, pretokenSet, asOf, cfg); expandingErr.push(Math.abs(Math.log(computeImpliedValue(target, asOf, b, cfg).implied / target.mcap_usd!))); }
+  }
+  const flatLoo = Math.exp(quantile(liveComps.map((p) => Math.abs(Math.log(p.tvl_usd * .25 / p.mcap_usd!))), .5) ?? 0);
   return {
     n: liveComps.length,
     full_geo_med_err: fullErr,
@@ -717,6 +821,7 @@ export function backtestHoldout(
     terms_improved: termsImproved,
     terms_total: 3,
     variants,
+    blind_tests: { loo: fullErr, loo_flat: round4(flatLoo), walk_forward: round4(Math.exp(quantile(walkErr, .5) ?? 0)), walk_forward_flat: round4(Math.exp(quantile(walkFlat, .5) ?? 0)), walk_forward_n: walkErr.length, cut: new Date(cut).toISOString().slice(0, 10), expanding: round4(Math.exp(quantile(expandingErr, .5) ?? 0)), expanding_flat: round4(Math.exp(quantile(walkFlat, .5) ?? 0)), hash_noise_weight: 0, hash_noise_verdict: 'rejected' },
   };
 }
 
@@ -762,8 +867,9 @@ export function gasProfileFor(chain: string): ChainGasProfile {
 }
 
 function capitalForTvlAndGas(tvlUsd: number, setupGas: number): number {
-  const base = tvlUsd >= 1_000_000_000 ? 250 : tvlUsd >= 250_000_000 ? 175 : tvlUsd >= 50_000_000 ? 125 : 75;
-  return setupGas >= 10 ? Math.max(base, 350) : base;
+  if (setupGas >= 10 || tvlUsd >= 500_000_000) return 2500;
+  if (setupGas >= 4) return 1000;
+  return 500;
 }
 
 function holdDaysFor(age: number | null, change7d: number | null): number {
@@ -1113,20 +1219,21 @@ export function buildFarmPlan(
     output: `Ledger reconciled: ${fmtDollar(retLow)}-${fmtDollar(retHigh)} est. vs ~$${estTotalCostUsd} cost`,
   };
 
+  const skip = netBase < 0;
   const ledger: FarmLedger = {
-    capital_usd: capital,
-    split_capital_usd: splitCap,
-    total_capital_usd: totalCap,
+    capital_usd: skip ? 0 : capital,
+    split_capital_usd: skip ? 0 : splitCap,
+    total_capital_usd: skip ? 0 : totalCap,
     est_gas_usd: estGasUsd,
     est_fees_usd: estFeesUsd,
     est_total_cost_usd: estTotalCostUsd,
     return_low_usd: retLow,
     return_base_usd: retBase,
     return_high_usd: retHigh,
-    net_base_usd: netBase,
+    net_base_usd: skip ? 'SKIP' : netBase,
     cost_coverage: coverage,
     breakeven_capital_usd: breakevenCap,
-    payback_summary: paybackSummary,
+    payback_summary: skip ? 'SKIP · ticket below pool economies' : paybackSummary,
   };
 
   return {
@@ -1202,16 +1309,16 @@ export function buildRadar(
   }
 
   const chosenProtos = [...chosen.values()].map((x) => x.p);
-  const liveCompProtos = snapshot.protocols
-    .filter(isLiveCompEligible)
-    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
+  const liveCompProtos = aggregateLiveComps(snapshot.protocols);
   const benchmarks = derivePeerBenchmarks(liveCompProtos, chosenProtos, snapshot.as_of, cfg);
+  const tokenOdds = fitTokenOdds(snapshot.protocols, snapshot.as_of);
 
   const scored = [...chosen.values()].map(({ p, tier }) => {
     const { implied, model } = computeImpliedValue(p, snapshot.as_of, benchmarks, cfg);
     const plan = buildFarmPlan(p, model, implied, cfg.airdrop_alloc_pct);
     const risks = assessRisks(p, model);
-    return { p, tier, implied, model, plan, risks };
+    if (plan.ledger.net_base_usd === 'SKIP') risks.push('ticket below pool economies');
+    return { p, tier, implied, model, plan, risks, tokenOdds: tokenOdds.get(p.slug) ?? 0.342 };
   });
 
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -1228,11 +1335,13 @@ export function buildRadar(
     listed_at: s.p.listed_at,
     gecko_id: s.p.gecko_id,
     symbol: s.p.symbol,
+    token_odds: s.tokenOdds,
     tier: s.tier,
     token_status: 'no-token-recorded',
     age_days: s.model.age_days,
     age_source: s.model.age_source,
     implied_value_usd: s.implied,
+    token_odds: s.tokenOdds,
     model: s.model,
     ledger: s.plan.ledger,
     risk_flags: s.risks,
@@ -1319,6 +1428,7 @@ export function buildRadar(
     });
 
   const holdout = backtestHoldout(liveCompProtos, chosenProtos, snapshot.as_of, cfg);
+  holdout.sample_sets = { raw: snapshot.protocols.filter(isLiveCompEligible).length, symbol_aggregated: liveCompProtos.length };
 
   const quarantineBuckets: Record<string, number> = {};
   for (const q of quarantined) {

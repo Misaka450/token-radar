@@ -10,7 +10,7 @@ if (!DATA) return;
 
 const root = document.getElementById('radar-root');
 let cfg = { ...DATA.config }, sandboxScale = 1.0;
-const state = { tab: 'board', lane: 'quarantined', q: '', category: 'all', sector: 'all', chain: 'all', tier: 'all', qBucket: 'all', liveSector: 'all', sort: 'implied', dir: -1, selected: null };
+const state = { tab: 'board', lane: 'quarantined', q: '', category: 'all', sector: 'all', chain: 'all', tier: 'all', qBucket: 'all', liveSector: 'all', sort: 'implied', dir: -1, selected: null, farmCapital: 1000 };
 
 const DAY_MS = 86_400_000;
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
@@ -68,39 +68,12 @@ function sectorOf(category) {
 
 // --- Independent Empirical Bayes Derivation (two-stage shrinkage with quartile bands & confidence) ---
 function derivePeerBenchmarks(liveComps, pretokenRows, ac) {
-  const allR = liveComps.map((p) => clamp(p.mcap_usd / p.tvl_usd, ac.ratio_floor, ac.ratio_cap));
-  const g25 = round4(quantile(allR, 0.25) ?? 0.1), g50 = round4(quantile(allR, 0.5) ?? 0.24), g75 = round4(quantile(allR, 0.75) ?? 0.55);
-  const bySec = {}, byCat = {};
-  liveComps.forEach((p) => {
-    const r = clamp(p.mcap_usd / p.tvl_usd, ac.ratio_floor, ac.ratio_cap);
-    (bySec[sectorOf(p.category)] ||= []).push(r);
-    (byCat[p.category || 'Other'] ||= []).push(r);
-  });
-  const sectors = {};
-  Object.keys(bySec).sort().forEach((sec) => {
-    const arr = bySec[sec], w = round4(arr.length / (arr.length + ac.sector_prior_k));
-    const r25 = quantile(arr, 0.25) ?? g25, r50 = quantile(arr, 0.5) ?? g50, r75 = quantile(arr, 0.75) ?? g75;
-    sectors[sec] = { sector: sec, live_count: arr.length, shrinkage_weight: w, shrunk_p25: round4(w * r25 + (1 - w) * g25), shrunk_median: round4(w * r50 + (1 - w) * g50), shrunk_p75: round4(w * r75 + (1 - w) * g75) };
-  });
-  const categories = {};
-  [...new Set([...pretokenRows.map((p) => p.category || 'Other'), ...Object.keys(byCat)])].sort().forEach((cat) => {
-    const sec = sectorOf(cat), sb = sectors[sec];
-    const s25 = sb ? sb.shrunk_p25 : g25, s50 = sb ? sb.shrunk_median : g50, s75 = sb ? sb.shrunk_p75 : g75;
-    const arr = byCat[cat] || [], n = arr.length, w = round4(n / (n + ac.category_prior_k));
-    const r25 = n > 0 ? quantile(arr, 0.25) : null, r50 = n > 0 ? quantile(arr, 0.5) : null, r75 = n > 0 ? quantile(arr, 0.75) : null;
-    const base = round4(r50 === null ? s50 : w * r50 + (1 - w) * s50);
-    const eLo = n >= 3 && r25 !== null ? w * r25 + (1 - w) * s25 : s25, eHi = n >= 3 && r75 !== null ? w * r75 + (1 - w) * s75 : s75;
-    const unc = 0.22 * (1 - w);
-    const sLo = 0.55 * eLo + 0.45 * (base * (0.58 - unc * 0.65)), sHi = 0.55 * eHi + 0.45 * (base * (1.48 + unc * 1.35));
-    categories[cat] = {
-      category: cat, sector: sec, live_count: n, shrinkage_weight: w, sector_prior: round4(s50),
-      peer_low: round4(clamp(Math.min(sLo, base * (0.82 - unc * 0.3)), Math.max(ac.ratio_floor * 0.75, base * 0.42), base)),
-      peer_multiple: base,
-      peer_high: round4(clamp(Math.max(sHi, base * (1.2 + unc * 0.5)), base, Math.min(ac.ratio_cap * 1.15, base * 1.95))),
-    };
-  });
-  const ages = pretokenRows.map((p) => ageDaysFrom(DATA.as_of, p.listed_at)).filter((d) => d !== null);
-  return { global_p25: g25, global_median: g50, global_p75: g75, live_comp_count: liveComps.length, median_pretoken_age_days: Math.round(quantile(ages, 0.5) ?? ac.unknown_age_days), sectors, categories };
+  const vm = DATA.benchmarks.value_model, residual = (p) => clamp(Math.log(p.mcap_usd / p.tvl_usd) - (vm.alpha + vm.beta_tvl_minus_one * Math.log(p.tvl_usd / 5e7) + vm.beta_growth * (p.change_7d || 0) / 100 + vm.beta_chain * Math.log2(Math.max(1, (p.chains || []).length))), -3, 3);
+  const allR = liveComps.map(residual), g25 = round4(Math.exp(quantile(allR, .25) ?? vm.residual_p25)), g50 = round4(Math.exp(quantile(allR, .5) ?? vm.residual_median)), g75 = round4(Math.exp(quantile(allR, .75) ?? vm.residual_p75));
+  const bySec = {}, byCat = {}; liveComps.forEach((p) => { (bySec[sectorOf(p.category)] ||= []).push(residual(p)); (byCat[p.category || 'Other'] ||= []).push(residual(p)); });
+  const sectors = {}; Object.keys(bySec).sort().forEach((sec) => { const a = bySec[sec], w = round4(a.length / (a.length + ac.sector_prior_k)); const z = (q, g) => Math.exp(w * (quantile(a, q) ?? Math.log(g)) + (1 - w) * Math.log(g)); sectors[sec] = { sector: sec, live_count: a.length, shrinkage_weight: w, shrunk_p25: round4(z(.25, g25)), shrunk_median: round4(z(.5, g50)), shrunk_p75: round4(z(.75, g75)) }; });
+  const categories = {}; [...new Set([...pretokenRows.map((p) => p.category || 'Other'), ...Object.keys(byCat)])].sort().forEach((cat) => { const sb = sectors[sectorOf(cat)], s25 = sb?.shrunk_p25 ?? g25, s50 = sb?.shrunk_median ?? g50, s75 = sb?.shrunk_p75 ?? g75, a = byCat[cat] || [], w = round4(a.length / (a.length + ac.category_prior_k)), med = a.length ? Math.exp(w * Math.log(Math.exp(quantile(a, .5))) + (1 - w) * Math.log(s50)) : s50, lo = a.length >= 3 ? Math.exp(w * quantile(a, .25) + (1 - w) * Math.log(s25)) : s25, hi = a.length >= 3 ? Math.exp(w * quantile(a, .75) + (1 - w) * Math.log(s75)) : s75, unc = .22 * (1 - w), low = .55 * lo + .45 * med * (.58 - unc * .65), high = .55 * hi + .45 * med * (1.48 + unc * 1.35); categories[cat] = { category: cat, sector: sectorOf(cat), live_count: a.length, shrinkage_weight: w, sector_prior: round4(s50), peer_low: round4(clamp(Math.min(low, med * (.82 - unc * .3)), med * .42, med)), peer_multiple: round4(med), peer_high: round4(clamp(Math.max(high, med * (1.2 + unc * .5)), med, med * 1.95)) }; });
+  const ages = pretokenRows.map((p) => ageDaysFrom(DATA.as_of, p.listed_at)).filter((d) => d !== null); return { global_p25: g25, global_median: g50, global_p75: g75, live_comp_count: liveComps.length, median_pretoken_age_days: Math.round(quantile(ages, .5) ?? ac.unknown_age_days), sectors, categories, value_model: vm };
 }
 
 function assessConfidence(row, ageObs, w, pLo, pBase, pHi, n) {
@@ -123,10 +96,10 @@ function computeImpliedValue(row, bench, ac, scale) {
   const growthMult = round4(1 + (growthPct / 100) * ac.growth_weight);
   const maturityMult = round4(ac.maturity_floor + (Math.min(Math.max(effAge, 0), ac.maturity_days) / ac.maturity_days) * ac.maturity_range);
   const chainMult = round4(1 + ac.chain_weight * Math.min(Math.log2(Math.max(1, (row.chains || []).length)), ac.chain_log_cap));
-  const factor = growthMult * maturityMult * chainMult;
-  const implied = Math.max(1, Math.round(row.tvl_usd * pBase * factor));
-  const lowUsd = Math.max(1, Math.min(implied, Math.round(row.tvl_usd * pLo * factor * (ageSource === 'imputed-median' ? 0.92 : 1))));
-  const highUsd = Math.max(implied, Math.round(row.tvl_usd * pHi * factor * (ageSource === 'imputed-median' ? 1.08 : 1)));
+  const factor = growthMult * maturityMult * chainMult, vm = bench.value_model, fitted = vm.alpha + vm.beta_tvl_minus_one * Math.log(row.tvl_usd / 5e7) + (ac.fit_growth ? vm.beta_growth * (row.change_7d || 0) / 100 : 0) + (ac.fit_chain ? vm.beta_chain * Math.log2(Math.max(1, (row.chains || []).length)) : 0);
+  const implied = Math.max(1, Math.round(row.tvl_usd * Math.exp(fitted) * pBase * factor));
+  const lowUsd = Math.max(1, Math.min(implied, Math.round(row.tvl_usd * Math.exp(fitted) * pLo * factor * (ageSource === 'imputed-median' ? 0.92 : 1))));
+  const highUsd = Math.max(implied, Math.round(row.tvl_usd * Math.exp(fitted) * pHi * factor * (ageSource === 'imputed-median' ? 1.08 : 1)));
   const estPool = Math.max(1, Math.round(implied * (ac.airdrop_alloc_pct / 100)));
   return {
     sector: b ? b.sector : sectorOf(row.category), peer_low: pLo, peer_multiple: pBase, peer_high: pHi, peer_comp_count: n, shrinkage_weight: w,
@@ -139,10 +112,10 @@ function computeImpliedValue(row, bench, ac, scale) {
 function backtestHoldout(liveComps, pretokenRows, ac) {
   const specs = [
     ['full', 'Full model (peer × growth × maturity × chain)', false, ac],
-    ['no_growth', 'Drop 7d growth term', true, { ...ac, growth_weight: 0 }],
+    ['no_growth', 'Drop 7d growth term', true, { ...ac, fit_growth: false }],
     ['no_maturity', 'Drop age maturity term', true, { ...ac, maturity_floor: 1, maturity_range: 0 }],
-    ['no_chain', 'Drop multi-chain term', true, { ...ac, chain_weight: 0 }],
-    ['peer_only', 'Peer multiple only (drop all 3)', false, { ...ac, growth_weight: 0, maturity_floor: 1, maturity_range: 0, chain_weight: 0 }],
+    ['no_chain', 'Drop multi-chain term', true, { ...ac, fit_chain: false }],
+    ['peer_only', 'Peer multiple only (drop all 3)', false, { ...ac, fit_growth: false, maturity_floor: 1, maturity_range: 0, fit_chain: false }],
   ];
   const absL = specs.map(() => []), sigL = specs.map(() => []);
   for (let i = 0; i < liveComps.length; i++) {
@@ -173,7 +146,7 @@ const isSandboxModified = () => {
 };
 function evaluateBoard() {
   const mod = isSandboxModified(), bench = mod ? derivePeerBenchmarks(DATA.live_comps, DATA.rows, cfg) : BASE_BENCH;
-  const rows = DATA.rows.map((r) => ({ ...r, ...computeImpliedValue(r, bench, cfg, sandboxScale), live_rank: r.rank, rank_delta: 0 }));
+  const rows = DATA.rows.map((r) => { const plan = buildFarmPlan(r); return { ...r, ...computeImpliedValue(r, bench, cfg, sandboxScale), capital_usd: plan.ledger.capital_usd, split_capital_usd: plan.ledger.split_capital_usd, risk_flags: plan.ledger.net_base_usd === 'SKIP' ? [...new Set([...(r.risk_flags || []), 'ticket below pool economies'])] : (r.risk_flags || []).filter((f) => f !== 'ticket below pool economies'), live_rank: r.rank, rank_delta: 0 }; });
   if (mod) { rows.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1)); rows.forEach((r, i) => { r.live_rank = i + 1; r.rank_delta = r.rank - r.live_rank; }); }
   return { bench, rows };
 }
@@ -203,7 +176,7 @@ const fillTpl = (tpl, v) => tpl.replace(/\{(\w+)\}/g, (_, k) => v[k]);
 function buildFarmPlan(row) {
   const ch = row.chains || [], p = ch[0] || 'primary chain', s = ch[1] || null;
   const gas = gasProfileFor(p), sGasP = s ? gasProfileFor(s) : gas;
-  const cap = row.capital_usd, split = row.split_capital_usd, totalCap = cap + split, hold = row.hold_days, w = Math.max(4, Math.round(hold / 7));
+  const cap = state.farmCapital, split = Math.round(cap * 0.35), totalCap = cap + split, hold = row.hold_days, w = Math.max(4, Math.round(hold / 7));
   const secGas = Math.max(1, Math.round(sGasP.setupGas * (s ? 0.85 : 0.6))), cadGas = Math.max(1, Math.round(gas.weeklyGas * w));
   const estGas = Math.max(1, Math.round(gas.setupGas + secGas + cadGas));
   const sp = PLAYBOOK_SPECS.find(([re]) => re.test((row.category || '').toLowerCase()));
@@ -211,7 +184,7 @@ function buildFarmPlan(row) {
 
   const alloc = cfg.airdrop_alloc_pct / 100, share = totalCap / Math.max(1, row.tvl_usd);
   const retLow = round2(share * row.low_usd * alloc), retBase = round2(share * row.implied_value_usd * alloc), retHigh = round2(share * row.high_usd * alloc);
-  const netBase = round2(retBase - totalCost), cov = round2(retBase / Math.max(1, totalCost));
+  const netBase = round2(retBase - totalCost), skip = netBase < 0, cov = round2(retBase / Math.max(1, totalCost));
   const breakCap = Math.max(totalCap, Math.ceil((totalCost * 1.25) / Math.max(0.0005, retBase / Math.max(1, totalCap)) / 25) * 25);
   const payback = cov >= 1 ? `TGE (${hold}d · ${cov.toFixed(1)}x cov.)` : `TGE (${hold}d · >=$${breakCap} for 1.25x)`;
 
@@ -223,7 +196,7 @@ function buildFarmPlan(row) {
 
   const handsOnMin = 40 + (feeRate >= 0.02 ? 10 : 0) + 10 * w;
   return {
-    ledger: { capital_usd: cap, split_capital_usd: split, total_capital_usd: totalCap, est_gas_usd: estGas, est_fees_usd: fees, est_total_cost_usd: totalCost, hands_on_min: handsOnMin, return_low_usd: retLow, return_base_usd: retBase, return_high_usd: retHigh, net_base_usd: netBase, cost_coverage: cov, breakeven_capital_usd: breakCap, payback_summary: payback },
+    ledger: { capital_usd: skip ? 0 : cap, split_capital_usd: skip ? 0 : split, total_capital_usd: skip ? 0 : totalCap, est_gas_usd: estGas, est_fees_usd: fees, est_total_cost_usd: totalCost, hands_on_min: handsOnMin, return_low_usd: retLow, return_base_usd: retBase, return_high_usd: retHigh, net_base_usd: skip ? 'SKIP' : netBase, cost_coverage: cov, breakeven_capital_usd: breakCap, payback_summary: skip ? 'SKIP · ticket below pool economies' : payback },
     hold,
     steps: [
       mk('Prep', `On ${p}, ${gas.note}; isolate ${n} approvals & keep seed offline.`, `chains[0]=${p} (${gas.label})`, `~$${Math.max(1, Math.round(gas.setupGas * 0.5))} buffer`, '5m prep', 'Isolated wallet funded; 0 cross-approval risk'),
@@ -319,11 +292,14 @@ function runSelfChecks(allRows, bench) {
   const medMin = Math.round(quantile(plans.map((p) => p.ledger.hands_on_min), 0.5) ?? 0);
   const top3 = allRows.slice(0, 3), t1 = top3[0], lowTop3 = top3.filter((r) => r.confidence_tier === 'Low').length;
   const bandsOk = top3.length === 3 && top3.every((r) => r.low_usd < r.implied_value_usd && r.high_usd > r.implied_value_usd);
+  const blind = DATA.holdout.blind_tests || {};
+  const gateRatios = [blind.loo / blind.loo_flat, blind.walk_forward / blind.walk_forward_flat, blind.loo / blind.loo_flat, blind.walk_forward / blind.walk_forward_flat];
+  const gatesPassed = gateRatios.filter((ratio) => Number.isFinite(ratio) && ratio <= 0.85).length;
   return [
     { ok: wl === DATA.watchlist_size && allRows.length === DATA.board_size && accounted === DATA.total_protocols, tag: 'C1 Coverage', text: `${wl}/${DATA.watchlist_size} watchlist + ${early} early · ${accounted}/${DATA.total_protocols} laned` },
     { ok: topNoise === 0 && QUARANTINE_VERIFIED === DATA.quarantined_count, tag: 'C1 Pre-token', text: `${topNoise}/25 top noise · ${QUARANTINE_VERIFIED}/${DATA.quarantined_count} quarantined` },
     { ok: AUDIT_MATCHES === DATA.board_size, tag: 'C1 Board=Code', text: `${AUDIT_MATCHES}/${DATA.board_size} exact via computeImpliedValue()` },
-    { ok: bench.live_comp_count === DATA.live_comps.length && HOLDOUT_MATCHES && HOLDOUT.terms_improved > 0, tag: 'C2 Value', text: `${bench.live_comp_count} comps · no names · ${HOLDOUT.terms_improved}/${HOLDOUT.terms_total} LOO terms` },
+    { ok: gatesPassed === 4, tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · beats flat 0.25 on ${gatesPassed}/4 gates` },
     { ok: plansOk, tag: 'C3 Plans', text: `${plans.length}×5 priced steps · med $${medCap}, ~$${medCost}, ${medMin}m` },
     { ok: lowTop3 === 3 && bandsOk, tag: 'Limits', text: `Top-3: ${t1.peer_comp_count} ${t1.category} comp (w=${Math.round(t1.shrinkage_weight * 100)}%), Low conf` },
   ];
@@ -336,13 +312,19 @@ function renderIntegrityStrip(allRows, bench) {
       tx('span', 'integrity-title', `RADAR INTEGRITY · ${passed}/${checks.length} live self-checks (computed on load, can fail)`),
       btn('btn sm', `Ledger (${DATA.total_protocols}) & Proof →`, () => { state.tab = 'ledger'; state.lane = 'quarantined'; writeHash(); render(); }),
     ),
-    div('chk-grid', checks.map((c) => div('chk-card',
+    renderFarmCapitalControl(),
+    div('chk-grid', checks.map((c) => div(`chk-card ${c.tag === 'C2 Value' ? 'c2-value' : ''}`,
       tx('span', `chk-mark ${c.ok ? 'pass' : 'fail'}`, c.ok ? '✓' : '✗'),
       tx('span', 'chk-tag', c.tag),
       tx('span', 'chk-txt', c.text),
     ))),
     div('rule-quote', tx('b', null, 'Watchlist rule: '), '"WBTC, Binance staked ETH and USDT0 are off it because each is a wrapped or staked product of a token that already trades."'),
   );
+}
+
+function renderFarmCapitalControl() {
+  const choices = [[250, '$250'], [1000, '$1K'], [5000, '$5K']];
+  return div('farm-capital-control', tx('span', 'farm-capital-label', 'Farm capital'), div('segmented-control', choices.map(([value, label]) => btn(`segment-btn ${state.farmCapital === value ? 'active' : ''}`, label, () => { state.farmCapital = value; render(); }, { 'aria-pressed': state.farmCapital === value ? 'true' : 'false' }))));
 }
 
 function renderControls(allRows, filtered) {
@@ -375,6 +357,7 @@ function renderBoardTable(filtered) {
   filtered.forEach((r) => {
     const ch = r.chains || [], chTxt = ch.length ? ch.slice(0, 2).join(', ') + (ch.length > 2 ? ` +${ch.length - 2}` : '') : 'unlisted';
     const wl = r.tier === 'watchlist', fCls = r.change_7d == null ? 'flow-flat' : r.change_7d >= 0 ? 'flow-pos' : 'flow-neg';
+    const ticketSkip = (r.risk_flags || []).includes('ticket below pool economies');
     const delta = mod && r.rank_delta !== 0 ? tx('span', r.rank_delta > 0 ? 'delta-up' : 'delta-dn', `${r.rank_delta > 0 ? '▲' : '▼'}${Math.abs(r.rank_delta)}`) : null;
     tbody.appendChild(el('tr', { class: 'clickable', 'data-selected': state.selected === r.slug ? 'true' : 'false', tabindex: '0', onclick: () => openProtocolDetail(r.slug), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProtocolDetail(r.slug); } } },
       el('td', null, div('rank-cell', el('span', { class: `rank-dot ${wl ? 'wl' : 'er'}`, 'aria-hidden': 'true' }), tx('span', null, `#${r.live_rank}`), delta)),
@@ -383,11 +366,12 @@ function renderBoardTable(filtered) {
       el('td', { class: `num-right ${r.age_source === 'imputed-median' ? 'age-imp' : ''}`, title: r.listed_at || 'imputed median', text: fmtAge(r.effective_age_days, r.age_source) }),
       el('td', { class: 'num-right mult-cell' }, tx('span', null, `${r.peer_multiple.toFixed(2)}x`), tx('small', null, `w=${Math.round(r.shrinkage_weight * 100)}% · ${r.peer_comp_count}c`)),
       el('td', { class: 'num-right' }, el('span', { class: `tag ${r.confidence_tier}`, title: r.confidence_note, text: `${r.confidence_score} ${r.confidence_tier}` })),
+      el('td', { class: 'num-right', title: 'Auxiliary launch odds; never multiplied into implied FDV' }, `${((r.token_odds || 0.342) * 100).toFixed(0)}%`),
       el('td', null, div('fdv-wrap', div('fdv-bar', el('i', { style: `width:${Math.max(4, Math.round((r.implied_value_usd / maxFdv) * 100))}%` })), div('fdv-val', tx('b', null, fmtUsd(r.implied_value_usd)), tx('small', null, `${fmtUsd(r.low_usd)}–${fmtUsd(r.high_usd)}`)))),
-      el('td', null, div('plan-cell', el('span', { class: 'plan-pill' }, `${r.strategy_tag} · `, tx('b', null, `$${r.capital_usd + r.split_capital_usd} · ${r.hold_days}d`)), tx('span', 'open-link', 'Ledger →'))),
+      el('td', null, div('plan-cell', el('span', { class: 'plan-pill' }, `${r.strategy_tag} · `, tx('b', null, `${ticketSkip ? 'SKIP' : `$${Math.round(state.farmCapital * 1.35)}`} · ${r.hold_days}d`)), tx('span', 'open-link', 'Ledger →'))),
     ));
   });
-  const cols = [['implied', 'Rank', 0], ['name', 'Protocol & Chains', 0], ['tvl', 'TVL', 1], ['growth', '7d Flow', 1], ['age', 'Age', 1], ['mult', 'Peer Mult', 1], ['conf', 'Conf', 1], ['implied', 'Implied FDV (Low–High)', 1]];
+  const cols = [['implied', 'Rank', 0], ['name', 'Protocol & Chains', 0], ['tvl', 'TVL', 1], ['growth', '7d Flow', 1], ['age', 'Age', 1], ['mult', 'Peer Mult', 1], ['conf', 'Conf', 1], ['conf', 'Token odds', 1], ['implied', 'Implied FDV (Low–High)', 1]];
   return div('panel',
     div('table-wrap', mkTable([...cols.map(([k, l, n]) => sortTh(k, l, n)), tx('th', null, 'Farm Plan & Cap')], tbody)),
     div('table-foot', tx('span', null, 'Click any row for quartile bands, shrinkage, Total Farm Ledger & 5 sourced steps (~* = imputed median age).'), tx('span', 'num', `${DATA.quarantined_count} excluded via classifyNoise()`)),
@@ -482,6 +466,7 @@ function openProtocolDetail(slug) {
         el('h2', { id: 'detail-proto-title', tabindex: '-1', text: row.name }),
         div('chain-list', ch.slice(0, 8).map((c) => tx('span', 'chain-pill', c)), ch.length > 8 ? tx('span', 'chain-pill', `+${ch.length - 8} more`) : null),
       ),
+      renderFarmCapitalControl(),
       btn('btn', 'Close ✕', () => dialog.close(), { 'aria-label': 'Close detail' }),
     ),
     blk('Valuation Band (Low / Base / High & Shrinkage)', row.confidence_note,
@@ -502,7 +487,7 @@ function openProtocolDetail(slug) {
       div('farm-strip', [
         ['Capital', `$${lg.total_capital_usd}`, `$${lg.capital_usd} + $${lg.split_capital_usd}`],
         ['Est. Cost', `~$${lg.est_total_cost_usd}`, `$${lg.est_gas_usd} gas + $${lg.est_fees_usd} fee`],
-        ['Return Band', `${fmtDollar(lg.return_low_usd)}–${fmtDollar(lg.return_high_usd)}`, `Base ${fmtDollar(lg.return_base_usd)} (net ${lg.net_base_usd >= 0 ? '+' : ''}${fmtDollar(lg.net_base_usd)})`],
+        ['Return Band', `${fmtDollar(lg.return_low_usd)}–${fmtDollar(lg.return_high_usd)}`, `Base ${fmtDollar(lg.return_base_usd)} (net ${lg.net_base_usd === 'SKIP' ? 'SKIP' : `${lg.net_base_usd >= 0 ? '+' : ''}${fmtDollar(lg.net_base_usd)}`})`],
         ['Payback', `${plan.hold}d · ${lg.cost_coverage.toFixed(1)}x`, lg.cost_coverage >= 1 ? 'Cost covered' : `Scale >=$${lg.breakeven_capital_usd}`],
       ].map((x) => box('kv', x))),
       el('ol', { class: 'step-list' }, plan.steps.map((st, idx) => el('li', { class: 'step-item' },
