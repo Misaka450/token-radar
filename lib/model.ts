@@ -329,6 +329,8 @@ export interface RadarData {
   live_comps: LiveRow[];
   quarantined: QuarantinedRow[];
   other_traded: OtherTradedRow[];
+  odds_train?: { slug: string; x: number[]; y: number }[];
+  odds_cv?: { brier: number; base_brier: number; auc: number; n: number };
 }
 
 export class SnapshotError extends Error {
@@ -645,14 +647,38 @@ export function fitValueModel(trainComps: SnapshotProtocol[], _asOf: string, cfg
 export function fitTokenOdds(protocols: SnapshotProtocol[], asOf: string): Map<string, number> {
   const rows = protocols.filter((p) => !classifyNoise(p, Number.MAX_SAFE_INTEGER));
   const xOf = (p: SnapshotProtocol): number[] => [1, ageDays(asOf, p.listed_at) === null ? 1 : ageDays(asOf, p.listed_at)! / 365, Math.log(Math.max(1, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, sectorOf(p.category) === 'Trading & Markets' ? 1 : 0, sectorOf(p.category) === 'Credit & Stablecoins' ? 1 : 0, sectorOf(p.category) === 'Yield & Curation' ? 1 : 0];
-  let b = Array(7).fill(0) as number[];
-  for (let step = 0; step < 8; step++) {
-    const a = Array.from({ length: 7 }, () => Array(7).fill(0)), y = Array(7).fill(0);
-    for (const p of rows) { const x = xOf(p), label = p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0, z = x.reduce((s, v, i) => s + v * b[i]!, 0), prob = 1 / (1 + Math.exp(-clamp(z, -30, 30))), w = Math.max(1e-5, prob * (1 - prob)); for (let i = 0; i < 7; i++) { y[i] += x[i]! * (label - prob); for (let j = 0; j < 7; j++) a[i]![j] += w * x[i]! * x[j]!; } }
-    for (let i = 1; i < 7; i++) a[i]![i] += 3;
-    b = solveLinear(a, y);
+  const labelOf = (p: SnapshotProtocol): number => (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0);
+  const fitB = (train: SnapshotProtocol[]): number[] => { let b = Array(7).fill(0) as number[]; for (let step = 0; step < 8; step++) { const a = Array.from({ length: 7 }, () => Array(7).fill(0)), y = Array(7).fill(0); for (const p of train) { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0), prob = 1 / (1 + Math.exp(-clamp(z, -30, 30))), w = Math.max(1e-5, prob * (1 - prob)); for (let i = 0; i < 7; i++) { y[i] += x[i]! * (labelOf(p) - prob); for (let j = 0; j < 7; j++) a[i]![j] += w * x[i]! * x[j]!; } } for (let i = 1; i < 7; i++) a[i]![i] += 3; b = solveLinear(a, y); } return b; };
+  const probOf = (b: number[], p: SnapshotProtocol): number => { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0); return round4(1 / (1 + Math.exp(-clamp(z, -30, 30)))); };
+  const b = fitB(rows);
+  return new Map(rows.map((p) => [p.slug, probOf(b, p)]));
+}
+
+export function tokenOddsTrain(protocols: SnapshotProtocol[], asOf: string): { slug: string; x: number[]; y: number }[] {
+  const xOf = (p: SnapshotProtocol): number[] => [1, ageDays(asOf, p.listed_at) === null ? 1 : ageDays(asOf, p.listed_at)! / 365, Math.log(Math.max(1, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, sectorOf(p.category) === 'Trading & Markets' ? 1 : 0, sectorOf(p.category) === 'Credit & Stablecoins' ? 1 : 0, sectorOf(p.category) === 'Yield & Curation' ? 1 : 0];
+  return protocols.filter((p) => !classifyNoise(p, Number.MAX_SAFE_INTEGER)).map((p) => ({ slug: p.slug, x: xOf(p), y: (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0) }));
+}
+
+/** Deterministic 10-fold CV for the token-odds model on the same filtered universe as fitTokenOdds. */
+export function tokenOddsCv(protocols: SnapshotProtocol[], asOf: string): { brier: number; base_brier: number; auc: number; n: number } {
+  const rows = protocols.filter((p) => !classifyNoise(p, Number.MAX_SAFE_INTEGER));
+  const labelOf = (p: SnapshotProtocol): number => (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0);
+  const xOf = (p: SnapshotProtocol): number[] => [1, ageDays(asOf, p.listed_at) === null ? 1 : ageDays(asOf, p.listed_at)! / 365, Math.log(Math.max(1, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, sectorOf(p.category) === 'Trading & Markets' ? 1 : 0, sectorOf(p.category) === 'Credit & Stablecoins' ? 1 : 0, sectorOf(p.category) === 'Yield & Curation' ? 1 : 0];
+  const fitB = (train: SnapshotProtocol[]): number[] => { let b = Array(7).fill(0) as number[]; for (let step = 0; step < 8; step++) { const a = Array.from({ length: 7 }, () => Array(7).fill(0)), y = Array(7).fill(0); for (const p of train) { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0), prob = 1 / (1 + Math.exp(-clamp(z, -30, 30))), w = Math.max(1e-5, prob * (1 - prob)); for (let i = 0; i < 7; i++) { y[i] += x[i]! * (labelOf(p) - prob); for (let j = 0; j < 7; j++) a[i]![j] += w * x[i]! * x[j]!; } } for (let i = 1; i < 7; i++) a[i]![i] += 3; b = solveLinear(a, y); } return b; };
+  const probOf = (b: number[], p: SnapshotProtocol): number => { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0); return 1 / (1 + Math.exp(-clamp(z, -30, 30))); };
+  const idx = rows.map((_, i) => i); let seed = 7; const rnd = (): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  for (let i = idx.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = idx[i]!; idx[i] = idx[j]!; idx[j] = t; }
+  const held = new Map<string, number>();
+  for (let f = 0; f < 10; f++) {
+    const testIdx = new Set(idx.filter((_, k) => k % 10 === f));
+    const b = fitB(rows.filter((_, i) => !testIdx.has(i)));
+    for (const i of testIdx) held.set(rows[i]!.slug, probOf(b, rows[i]!));
   }
-  return new Map(rows.map((p) => { const x = xOf(p), z = x.reduce((s, v, i) => s + v * b[i]!, 0); return [p.slug, round4(1 / (1 + Math.exp(-clamp(z, -30, 30))))]; }));
+  const n = rows.length; const base = rows.reduce((s, p) => s + labelOf(p), 0) / n;
+  const brier = rows.reduce((s, p) => s + (held.get(p.slug)! - labelOf(p)) ** 2, 0) / n;
+  const pos = rows.filter((p) => labelOf(p) === 1).map((p) => held.get(p.slug)!), neg = rows.filter((p) => labelOf(p) === 0).map((p) => held.get(p.slug)!);
+  let wins = 0; for (const a of pos) for (const c of neg) wins += a > c ? 1 : a === c ? 0.5 : 0;
+  return { brier: round4(brier), base_brier: round4(base * (1 - base)), auc: round4(pos.length && neg.length ? wins / (pos.length * neg.length) : 0), n };
 }
 
 /** Scores valuation confidence (0-100) from peer sample shrinkage weight, peer IQR tightness, and field completeness. */
@@ -1363,6 +1389,7 @@ export function buildRadar(
     age_source: s.model.age_source,
     tier: s.tier,
     implied_value_usd: s.implied,
+    token_odds: s.tokenOdds,
     low_usd: s.model.low_usd,
     high_usd: s.model.high_usd,
     peer_low: s.model.peer_low,
@@ -1461,6 +1488,8 @@ export function buildRadar(
     live_comps,
     quarantined,
     other_traded,
+    odds_train: tokenOddsTrain(snapshot.protocols, snapshot.as_of),
+    odds_cv: tokenOddsCv(snapshot.protocols, snapshot.as_of),
   };
 
   return { board, radar };

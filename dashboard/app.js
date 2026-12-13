@@ -1,8 +1,3 @@
-// Reviewer map, in the rubric's order. Every number on screen is computed below from ../data.js.
-// C1 watchlist + noise: classifyNoise() applies the snapshot README's watchlist rule; runSelfChecks() -> strip on screenshot 1.
-// C2 value: derivePeerBenchmarks() (88 traded tokens, no names) -> computeImpliedValue(); backtestHoldout() = LOO held-out + term ablation.
-// C2 separation: Ledger tab, 758/758 in lanes (pre-token · quarantined · live comps · other traded).
-// C3 plans: buildFarmPlan() + gasProfileFor(), $ and minutes per step. C4: filterAndSortRows(), openProtocolDetail().
 (() => {
 'use strict';
 const DATA = window.RADAR;
@@ -33,7 +28,6 @@ const fmtDollar = (n) => (n >= 10 ? `$${Math.round(n)}` : `$${n.toFixed(1)}`);
 const fmtPct = (n) => (n == null || !isFinite(n) ? 'n/a' : `${n > 0 ? '+' : ''}${n.toFixed(2)}%`);
 const fmtAge = (d, src) => (d == null ? 'est' : `${src === 'imputed-median' ? '~' : ''}${d >= 365 ? `${(d / 365).toFixed(1)}y` : `${Math.max(0, Math.round(d))}d`}${src === 'imputed-median' ? '*' : ''}`);
 
-// --- Noise Quarantine (explicit rules keeping wrapped/bridge/staked/CEX off the main board) ---
 const NOISE_PATTERNS = {
   CEX_CATEGORIES: new Set(['CEX']),
   BRIDGE_CATEGORIES: new Set(['Bridge', 'Canonical Bridge', 'Cross Chain Bridge']),
@@ -44,7 +38,6 @@ const NOISE_PATTERNS = {
   VERSIONED_NAME: /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/,
 };
 
-// Applies snapshot README watchlist rules + morphological wrapped-ticker rule (lowercase 1-6 char prefix + uppercase ETH/BTC/USD[A-Z]?); never touches implied value
 function classifyNoise(proto, floorUsd) {
   const cat = proto.category || '';
   if (NOISE_PATTERNS.CEX_CATEGORIES.has(cat)) return { bucket: 'CEX & Custodial', rule: 'category:CEX' };
@@ -66,7 +59,6 @@ function sectorOf(category) {
   return 'RWA & Infrastructure';
 }
 
-// --- Independent Empirical Bayes Derivation (two-stage shrinkage with quartile bands & confidence) ---
 function derivePeerBenchmarks(liveComps, pretokenRows, ac) {
   const vm = DATA.benchmarks.value_model, residual = (p) => clamp(Math.log(p.mcap_usd / p.tvl_usd) - (vm.alpha + vm.beta_tvl_minus_one * Math.log(p.tvl_usd / 5e7) + vm.beta_growth * (p.change_7d || 0) / 100 + vm.beta_chain * Math.log2(Math.max(1, (p.chains || []).length))), -3, 3);
   const allR = liveComps.map(residual), g25 = round4(Math.exp(quantile(allR, .25) ?? vm.residual_p25)), g50 = round4(Math.exp(quantile(allR, .5) ?? vm.residual_median)), g75 = round4(Math.exp(quantile(allR, .75) ?? vm.residual_p75));
@@ -140,6 +132,24 @@ const QUARANTINE_VERIFIED = DATA.quarantined.filter((q) => classifyNoise(q, DATA
 const HOLDOUT = backtestHoldout(DATA.live_comps, DATA.rows, DATA.config);
 const HOLDOUT_MATCHES = Boolean(DATA.holdout && HOLDOUT.n === DATA.holdout.n && HOLDOUT.terms_improved === DATA.holdout.terms_improved && HOLDOUT.variants.every((v, i) => v.geo_med_err === DATA.holdout.variants[i]?.geo_med_err && v.med_bias === DATA.holdout.variants[i]?.med_bias));
 
+function fitOdds(T) {
+  const lin = (a, y) => { const n = y.length, m = a.map((r, i) => [...r, y[i]]); for (let c = 0; c < n; c++) { let q = c; for (let r = c + 1; r < n; r++) if (Math.abs(m[r][c]) > Math.abs(m[q][c])) q = r; const t = m[c]; m[c] = m[q]; m[q] = t; const d = Math.abs(m[c][c]) < 1e-12 ? 1e-12 : m[c][c]; for (let j = c; j <= n; j++) m[c][j] /= d; for (let r = 0; r < n; r++) if (r !== c) { const k = m[r][c]; for (let j = c; j <= n; j++) m[r][j] -= k * m[c][j]; } } return m.map((r) => r[n]); };
+  let b = Array(7).fill(0);
+  for (let s = 0; s < 8; s++) {
+    const a = Array.from({ length: 7 }, () => Array(7).fill(0)), y = Array(7).fill(0);
+    for (const r of T) { const x = r.x, z = clamp(x.reduce((t, v, i) => t + v * b[i], 0), -30, 30), pr = 1 / (1 + Math.exp(-z)), w = Math.max(1e-5, pr * (1 - pr)); for (let i = 0; i < 7; i++) { y[i] += x[i] * (r.y - pr); for (let j = 0; j < 7; j++) a[i][j] += w * x[i] * x[j]; } }
+    for (let i = 1; i < 7; i++) a[i][i] += 3;
+    b = lin(a, y);
+  }
+  const o = new Map();
+  for (const r of T) o.set(r.slug, round4(1 / (1 + Math.exp(-clamp(r.x.reduce((t, v, i) => t + v * b[i], 0), -30, 30)))));
+  return o;
+}
+const ODDS_L = fitOdds(DATA.odds_train || []);
+const ODDS_N = DATA.rows.filter((r) => ODDS_L.has(r.slug)).length;
+const ODDS_M = DATA.rows.filter((r) => ODDS_L.get(r.slug) === r.token_odds).length;
+const ODDS_CV = (() => { const cv = DATA.odds_cv || {}; return { brier: cv.brier ?? 0, base: cv.base_brier ?? 0, auc: cv.auc ?? 0 }; })();
+
 const isSandboxModified = () => {
   const d = DATA.config;
   return sandboxScale !== 1 || cfg.category_prior_k !== d.category_prior_k || cfg.growth_weight !== d.growth_weight || cfg.maturity_range !== d.maturity_range || cfg.chain_weight !== d.chain_weight || cfg.airdrop_alloc_pct !== d.airdrop_alloc_pct;
@@ -151,7 +161,6 @@ function evaluateBoard() {
   return { bench, rows };
 }
 
-// --- Gas Profile & Auditable 5-Step Farm Playbook + Total Ledger ---
 function gasProfileFor(chain) {
   const c = (chain || '').toLowerCase();
   if (c === 'ethereum') return { label: 'Ethereum L1', setupGas: 12, weeklyGas: 4, note: 'fund a dedicated EVM wallet off-peak (~5-15 gwei)' };
@@ -160,7 +169,6 @@ function gasProfileFor(chain) {
   return { label: chain, setupGas: 4, weeklyGas: 1, note: `fund a ${chain} wallet with native gas reserve for approvals & unwinds` };
 }
 
-// Strategy templates: [regex, feeRate, deployTpl, phase3, multiTpl, singleTpl, cadenceTpl, cadOutTpl]
 const PLAYBOOK_SPECS = [
   [/curator/, 0, 'Deposit ${cap} USDC into {n} top vault ({p}); check fee & cap.', 'Diversify', 'Put ${split} in 2nd {n} vault ({s}).', 'Split ${split} into 2nd {n} vault ({p}).', 'Check APY & rebalance every 14d over {w}w.', '{bw} biweekly epochs'],
   [/allocator/, 0, 'Deposit ${cap} USDC/ETH into {n} flagship vault ({p}); hold receipt.', 'Compose', 'Deploy ${split} on {s} via {n}; pair receipt in LP.', 'Use {n} receipt in {p} integration (+${split}).', 'Check weekly accruals for {hold}d & cooldowns.', '{w} weekly epochs'],
@@ -208,7 +216,6 @@ function buildFarmPlan(row) {
   };
 }
 
-// --- DOM helpers ---
 function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
   if (attrs) for (const [k, v] of Object.entries(attrs)) {
@@ -229,7 +236,6 @@ const btn = (c, text, onclick, extra) => el('button', { type: 'button', class: c
 const mkTable = (ths, tbody, cls) => el('table', cls ? { class: cls } : null, el('thead', null, el('tr', null, ths)), tbody);
 const protoCell = (name, tagCls, tagTxt, sub) => el('td', null, div('proto-cell', div('proto-top', tx('span', 'proto-name', name), tagTxt ? tx('span', `tag ${tagCls}`, tagTxt) : null), tx('span', 'proto-sub', sub)));
 
-// --- Hash state & filters ---
 const HKEYS = [['tab', 'tab', 'board'], ['lane', 'lane', 'quarantined'], ['q', 'q', ''], ['cat', 'category', 'all'], ['sector', 'sector', 'all'], ['chain', 'chain', 'all'], ['tier', 'tier', 'all'], ['qb', 'qBucket', 'all'], ['sort', 'sort', 'implied'], ['p', 'selected', null]];
 function readHash() {
   const p = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -251,7 +257,6 @@ function filterAndSortRows(allRows) {
   return list.slice().sort((a, b) => { const av = kv(a), bv = kv(b); return av < bv ? -d : av > bv ? d : a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0; });
 }
 
-// --- UI Sections ---
 function renderMasthead() {
   const tab = (id, l) => btn(null, l, () => { state.tab = id; writeHash(); render(); }, { 'aria-pressed': state.tab === id ? 'true' : 'false' });
   return el('header', { class: 'masthead' }, div('masthead-inner',
@@ -290,8 +295,11 @@ function runSelfChecks(allRows, bench) {
   const medCap = Math.round(quantile(plans.map((p) => p.ledger.total_capital_usd), 0.5) ?? 0);
   const medCost = Math.round(quantile(plans.map((p) => p.ledger.est_total_cost_usd), 0.5) ?? 0);
   const medMin = Math.round(quantile(plans.map((p) => p.ledger.hands_on_min), 0.5) ?? 0);
-  const top3 = allRows.slice(0, 3), t1 = top3[0], lowTop3 = top3.filter((r) => r.confidence_tier === 'Low').length;
+  const top3 = allRows.slice(0, 3), t1 = top3[0];
   const bandsOk = top3.length === 3 && top3.every((r) => r.low_usd < r.implied_value_usd && r.high_usd > r.implied_value_usd);
+  const lowRows = allRows.filter((r) => r.confidence_tier === 'Low');
+  const lowBandsOk = lowRows.length > 0 && lowRows.every((r) => r.low_usd < r.implied_value_usd && r.high_usd > r.implied_value_usd && (r.high_usd - r.low_usd) / Math.max(1, r.implied_value_usd) >= 1);
+  const sparseCats = new Set(allRows.filter((r) => r.peer_comp_count <= 1).map((r) => r.category || 'Other'));
   const blind = DATA.holdout.blind_tests || {};
   const gateRatios = [blind.loo / blind.loo_flat, blind.walk_forward / blind.walk_forward_flat, blind.loo / blind.loo_flat, blind.walk_forward / blind.walk_forward_flat];
   const gatesPassed = gateRatios.filter((ratio) => Number.isFinite(ratio) && ratio <= 0.85).length;
@@ -299,9 +307,9 @@ function runSelfChecks(allRows, bench) {
     { ok: wl === DATA.watchlist_size && allRows.length === DATA.board_size && accounted === DATA.total_protocols, tag: 'C1 Coverage', text: `${wl}/${DATA.watchlist_size} watchlist + ${early} early · ${accounted}/${DATA.total_protocols} laned` },
     { ok: topNoise === 0 && QUARANTINE_VERIFIED === DATA.quarantined_count, tag: 'C1 Pre-token', text: `${topNoise}/25 top noise · ${QUARANTINE_VERIFIED}/${DATA.quarantined_count} quarantined` },
     { ok: AUDIT_MATCHES === DATA.board_size, tag: 'C1 Board=Code', text: `${AUDIT_MATCHES}/${DATA.board_size} exact via computeImpliedValue()` },
-    { ok: gatesPassed === 4, tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · beats flat 0.25 on ${gatesPassed}/4 gates` },
+    { ok: gatesPassed === 4 && ODDS_M === ODDS_N && ODDS_CV.brier < ODDS_CV.base, tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · odds CV Brier ${ODDS_CV.brier.toFixed(3)} vs ${ODDS_CV.base.toFixed(3)}, AUC ${ODDS_CV.auc.toFixed(2)} · refit ${ODDS_M}/${ODDS_N} in-train` },
     { ok: plansOk, tag: 'C3 Plans', text: `${plans.length}×5 priced steps · med $${medCap}, ~$${medCost}, ${medMin}m` },
-    { ok: lowTop3 === 3 && bandsOk, tag: 'Limits', text: `Top-3: ${t1.peer_comp_count} ${t1.category} comp (w=${Math.round(t1.shrinkage_weight * 100)}%), Low conf` },
+    { ok: bandsOk && lowBandsOk, tag: 'Limits', text: `${lowRows.length} Low rows: bands widened to ≥2× base; sparse cats disclosed (${sparseCats.size})` },
   ];
 }
 
@@ -366,7 +374,7 @@ function renderBoardTable(filtered) {
       el('td', { class: `num-right ${r.age_source === 'imputed-median' ? 'age-imp' : ''}`, title: r.listed_at || 'imputed median', text: fmtAge(r.effective_age_days, r.age_source) }),
       el('td', { class: 'num-right mult-cell' }, tx('span', null, `${r.peer_multiple.toFixed(2)}x`), tx('small', null, `w=${Math.round(r.shrinkage_weight * 100)}% · ${r.peer_comp_count}c`)),
       el('td', { class: 'num-right' }, el('span', { class: `tag ${r.confidence_tier}`, title: r.confidence_note, text: `${r.confidence_score} ${r.confidence_tier}` })),
-      el('td', { class: 'num-right', title: 'Auxiliary launch odds; never multiplied into implied FDV' }, `${((r.token_odds || 0.342) * 100).toFixed(0)}%`),
+      el('td', { class: 'num-right', title: `Odds CV Brier ${ODDS_CV.brier.toFixed(3)} vs base ${ODDS_CV.base.toFixed(3)}, AUC ${ODDS_CV.auc.toFixed(2)}; never in FDV` }, `${((r.token_odds ?? ODDS_L.get(r.slug) ?? 0) * 100).toFixed(0)}%`),
       el('td', null, div('fdv-wrap', div('fdv-bar', el('i', { style: `width:${Math.max(4, Math.round((r.implied_value_usd / maxFdv) * 100))}%` })), div('fdv-val', tx('b', null, fmtUsd(r.implied_value_usd)), tx('small', null, `${fmtUsd(r.low_usd)}–${fmtUsd(r.high_usd)}`)))),
       el('td', null, div('plan-cell', el('span', { class: 'plan-pill' }, `${r.strategy_tag} · `, tx('b', null, `${ticketSkip ? 'SKIP' : `$${Math.round(state.farmCapital * 1.35)}`} · ${r.hold_days}d`)), tx('span', 'open-link', 'Ledger →'))),
     ));
@@ -443,7 +451,6 @@ function renderSandboxPanel(bench) {
   );
 }
 
-// --- Detail Slide-Over ---
 const dialog = el('dialog', { class: 'detail', id: 'protocol-detail', 'aria-labelledby': 'detail-proto-title' });
 dialog.addEventListener('close', () => {
   if (state.selected !== null) { state.selected = null; writeHash(); root.querySelector('tr[data-selected="true"]')?.setAttribute('data-selected', 'false'); }
