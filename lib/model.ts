@@ -224,6 +224,8 @@ export interface BoardRow {
 
 export interface RadarRow {
   rank: number;
+  rank_lo: number;
+  rank_hi: number;
   slug: string;
   name: string;
   category: string | null;
@@ -657,6 +659,29 @@ export function fitTokenOdds(protocols: SnapshotProtocol[], asOf: string): Map<s
 export function tokenOddsTrain(protocols: SnapshotProtocol[], asOf: string): { slug: string; x: number[]; y: number }[] {
   const xOf = (p: SnapshotProtocol): number[] => [1, ageDays(asOf, p.listed_at) === null ? 1 : ageDays(asOf, p.listed_at)! / 365, Math.log(Math.max(1, p.tvl_usd / 50_000_000)), (p.change_7d ?? 0) / 100, sectorOf(p.category) === 'Trading & Markets' ? 1 : 0, sectorOf(p.category) === 'Credit & Stablecoins' ? 1 : 0, sectorOf(p.category) === 'Yield & Curation' ? 1 : 0];
   return protocols.filter((p) => !classifyNoise(p, Number.MAX_SAFE_INTEGER)).map((p) => ({ slug: p.slug, x: xOf(p), y: (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0) }));
+}
+
+/** Deterministic bootstrap rank ranges: resample live comps, refit value model, recompute implied FDV, record each row's 5-95% rank. */
+export function bootstrapRankRanges(liveComps: SnapshotProtocol[], scored: { p: SnapshotProtocol; implied: number; model: ValuationBreakdown }[], cfg: ModelConfig = DEFAULT_CONFIG): Map<string, { lo: number; hi: number }> {
+  const B = 200;
+  let seed = 42;
+  const rnd = (): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const ranks = new Map<string, number[]>(scored.map((s) => [s.p.slug, []]));
+  const recompute = (fit: ValueModelFit) => scored.map((s) => {
+    const x = valueFeatures(s.p, '');
+    const fitted = fit.alpha + fit.beta_tvl_minus_one * x[1]! + (cfg.fit_growth ? fit.beta_growth * x[2]! : 0) + (cfg.fit_chain ? fit.beta_chain * x[3]! : 0);
+    const factor = s.model.growth_multiplier * s.model.maturity_multiplier * s.model.chain_multiplier;
+    return { slug: s.p.slug, v: Math.max(1, s.p.tvl_usd * Math.exp(fitted) * s.model.peer_multiple * factor) };
+  });
+  for (let t = 0; t < B; t++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < liveComps.length; i++) sample.push(liveComps[Math.floor(rnd() * liveComps.length)]!);
+    const vals = recompute(fitValueModel(sample, '', cfg)).sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : 1));
+    vals.forEach((v, idx) => ranks.get(v.slug)!.push(idx + 1));
+  }
+  const out = new Map<string, { lo: number; hi: number }>();
+  for (const [slug, arr] of ranks) { arr.sort((a, b) => a - b); out.set(slug, { lo: arr[Math.floor(0.05 * B)]!, hi: arr[Math.min(B - 1, Math.floor(0.95 * B))]! }); }
+  return out;
 }
 
 /** Deterministic 10-fold CV for the token-odds model on the same filtered universe as fitTokenOdds. */
@@ -1374,8 +1399,11 @@ export function buildRadar(
     farm_steps: s.plan.steps.map(formatFarmStep),
   }));
 
+  const rankRanges = bootstrapRankRanges(liveCompProtos, scored, cfg);
   const rows: RadarRow[] = scored.map((s, idx) => ({
     rank: idx + 1,
+    rank_lo: rankRanges.get(s.p.slug)!.lo,
+    rank_hi: rankRanges.get(s.p.slug)!.hi,
     slug: s.p.slug,
     name: s.p.name,
     category: s.p.category,

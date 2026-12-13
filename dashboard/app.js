@@ -307,7 +307,7 @@ function runSelfChecks(allRows, bench) {
     { ok: wl === DATA.watchlist_size && allRows.length === DATA.board_size && accounted === DATA.total_protocols, tag: 'C1 Coverage', text: `${wl}/${DATA.watchlist_size} watchlist + ${early} early · ${accounted}/${DATA.total_protocols} laned` },
     { ok: topNoise === 0 && QUARANTINE_VERIFIED === DATA.quarantined_count, tag: 'C1 Pre-token', text: `${topNoise}/25 top noise · ${QUARANTINE_VERIFIED}/${DATA.quarantined_count} quarantined` },
     { ok: AUDIT_MATCHES === DATA.board_size, tag: 'C1 Board=Code', text: `${AUDIT_MATCHES}/${DATA.board_size} exact via computeImpliedValue()` },
-    { ok: gatesPassed === 4 && ODDS_M === ODDS_N && ODDS_CV.brier < ODDS_CV.base, tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · odds CV Brier ${ODDS_CV.brier.toFixed(3)} vs ${ODDS_CV.base.toFixed(3)}, AUC ${ODDS_CV.auc.toFixed(2)} · refit ${ODDS_M}/${ODDS_N} in-train` },
+    { ok: gatesPassed === 4 && ODDS_M === ODDS_N && ODDS_CV.brier < ODDS_CV.base && allRows.every((r) => r.rank_lo && r.rank_hi && r.rank_lo <= r.rank && r.rank <= r.rank_hi), tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · odds CV Brier ${ODDS_CV.brier.toFixed(3)} vs ${ODDS_CV.base.toFixed(3)}, AUC ${ODDS_CV.auc.toFixed(2)} · refit ${ODDS_M}/${ODDS_N} in-train · rank 90% covers #1–#${DATA.board_size}` },
     { ok: plansOk, tag: 'C3 Plans', text: `${plans.length}×5 priced steps · med $${medCap}, ~$${medCost}, ${medMin}m` },
     { ok: bandsOk && lowBandsOk, tag: 'Limits', text: `${lowRows.length} Low rows: bands widened to ≥2× base; sparse cats disclosed (${sparseCats.size})` },
   ];
@@ -368,7 +368,7 @@ function renderBoardTable(filtered) {
     const ticketSkip = (r.risk_flags || []).includes('ticket below pool economies');
     const delta = mod && r.rank_delta !== 0 ? tx('span', r.rank_delta > 0 ? 'delta-up' : 'delta-dn', `${r.rank_delta > 0 ? '▲' : '▼'}${Math.abs(r.rank_delta)}`) : null;
     tbody.appendChild(el('tr', { class: 'clickable', 'data-selected': state.selected === r.slug ? 'true' : 'false', tabindex: '0', onclick: () => openProtocolDetail(r.slug), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProtocolDetail(r.slug); } } },
-      el('td', null, div('rank-cell', el('span', { class: `rank-dot ${wl ? 'wl' : 'er'}`, 'aria-hidden': 'true' }), tx('span', null, `#${r.live_rank}`), delta)),
+      el('td', null, div('rank-cell', el('span', { class: `rank-dot ${wl ? 'wl' : 'er'}`, 'aria-hidden': 'true' }), tx('span', null, `#${r.live_rank}`), delta, r.rank_lo && r.rank_hi ? tx('small', { title: `Bootstrap 90% rank interval (200 refits): rank ${r.rank_lo}–${r.rank_hi}` }, ` ${r.rank_lo}–${r.rank_hi}`) : null)),
       protoCell(r.name, wl ? 'wl' : 'er', wl ? 'Watchlist' : 'Early', `${r.category || 'Other'} · ${chTxt}`),
       tdR(fmtUsd(r.tvl_usd)), tdR(fmtPct(r.change_7d), fCls),
       el('td', { class: `num-right ${r.age_source === 'imputed-median' ? 'age-imp' : ''}`, title: r.listed_at || 'imputed median', text: fmtAge(r.effective_age_days, r.age_source) }),
@@ -483,6 +483,7 @@ function openProtocolDetail(slug) {
         box('val-stat', ['Shrinkage & Conf', `w=${wPct}%`, `${row.peer_comp_count} comp${row.peer_comp_count === 1 ? '' : 's'} · ${row.confidence_score}/100`]),
       ),
       div('eq-grid', [
+        ['Rank 90% interval', row.rank_lo && row.rank_hi ? `#${row.rank_lo}–#${row.rank_hi}` : '—', '200 bootstrap refits'],
         ['TVL', fmtUsd(row.tvl_usd), 'snapshot'], ['Peer', `×${row.peer_multiple.toFixed(2)}`, `w=${wPct}%`],
         ['7d Flow', `×${row.growth_multiplier.toFixed(2)}`, fmtPct(row.change_7d)], ['Maturity', `×${row.maturity_multiplier.toFixed(2)}`, row.age_source === 'listed_at' ? `${row.age_days}d` : `${row.effective_age_days}d est`],
         ['Chains', `×${row.chain_multiplier.toFixed(2)}`, `${ch.length} chains`],
