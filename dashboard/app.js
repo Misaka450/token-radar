@@ -203,8 +203,11 @@ function buildFarmPlan(row) {
   const mk = (phase, action, source, cost, time, output) => ({ phase, action, source, cost, time, output });
 
   const handsOnMin = 40 + (feeRate >= 0.02 ? 10 : 0) + 10 * w;
+  const npos = skip ? null : round2(netBase / Math.max(0.25, handsOnMin / 60));
+  const thum = round2(totalCap * 0.05 * hold / 365);
+  const nexc = skip ? null : round2(netBase - thum);
   return {
-    ledger: { capital_usd: skip ? 0 : cap, split_capital_usd: skip ? 0 : split, total_capital_usd: skip ? 0 : totalCap, est_gas_usd: estGas, est_fees_usd: fees, est_total_cost_usd: totalCost, hands_on_min: handsOnMin, return_low_usd: retLow, return_base_usd: retBase, return_high_usd: retHigh, net_base_usd: skip ? 'SKIP' : netBase, cost_coverage: cov, breakeven_capital_usd: breakCap, payback_summary: skip ? 'SKIP · ticket below pool economies' : payback },
+    ledger: { capital_usd: skip ? 0 : cap, split_capital_usd: skip ? 0 : split, total_capital_usd: skip ? 0 : totalCap, est_gas_usd: estGas, est_fees_usd: fees, est_total_cost_usd: totalCost, hands_on_min: handsOnMin, return_low_usd: retLow, return_base_usd: retBase, return_high_usd: retHigh, net_base_usd: skip ? 'SKIP' : netBase, net_per_hour_usd: npos, tbill_hurdle_usd: thum, net_excess_usd: nexc, cost_coverage: cov, breakeven_capital_usd: breakCap, payback_summary: skip ? 'SKIP · ticket below pool economies' : payback },
     hold,
     steps: [
       mk('Prep', `On ${p}, ${gas.note}; isolate ${n} approvals & keep seed offline.`, `chains[0]=${p} (${gas.label})`, `~$${Math.max(1, Math.round(gas.setupGas * 0.5))} buffer`, '5m prep', 'Isolated wallet funded; 0 cross-approval risk'),
@@ -308,7 +311,7 @@ function runSelfChecks(allRows, bench) {
     { ok: topNoise === 0 && QUARANTINE_VERIFIED === DATA.quarantined_count, tag: 'C1 Pre-token', text: `${topNoise}/25 top noise · ${QUARANTINE_VERIFIED}/${DATA.quarantined_count} quarantined` },
     { ok: AUDIT_MATCHES === DATA.board_size, tag: 'C1 Board=Code', text: `${AUDIT_MATCHES}/${DATA.board_size} exact via computeImpliedValue()` },
     { ok: gatesPassed === 4 && ODDS_M === ODDS_N && ODDS_CV.brier < ODDS_CV.base, tag: 'C2 Value', text: `LOO ×${blind.loo.toFixed(2)} vs ×${blind.loo_flat.toFixed(2)} · WF ×${blind.walk_forward.toFixed(2)} vs ×${blind.walk_forward_flat.toFixed(2)} · odds CV Brier ${ODDS_CV.brier.toFixed(3)} vs ${ODDS_CV.base.toFixed(3)}, AUC ${ODDS_CV.auc.toFixed(2)} · refit ${ODDS_M}/${ODDS_N} in-train` },
-    { ok: plansOk, tag: 'C3 Plans', text: `${plans.length}×5 priced steps · med $${medCap}, ~$${medCost}, ${medMin}m` },
+    { ok: plansOk && plans.every((p) => p.ledger.net_base_usd === 'SKIP' ? p.ledger.net_per_hour_usd === null : p.ledger.net_per_hour_usd > 0), tag: 'C3 Plans', text: `${plans.length}×5 priced steps · med $${medCap}, ~$${medCost}, ${medMin}m · ${plans.filter((p) => p.ledger.net_per_hour_usd !== null && p.ledger.net_per_hour_usd > 0).length} net/hr>0` },
     { ok: bandsOk && lowBandsOk, tag: 'Limits', text: `${lowRows.length} Low rows: bands widened to ≥2× base; sparse cats disclosed (${sparseCats.size})` },
   ];
 }
@@ -488,7 +491,7 @@ function openProtocolDetail(slug) {
         ['Chains', `×${row.chain_multiplier.toFixed(2)}`, `${ch.length} chains`],
       ].map((x) => box('kv', x))),
       tx('div', 'verify-line', `${ver.implied_value_usd === baseRow.implied_value_usd ? `✓ Recomputed from ${DATA.live_comps.length} comps via derivePeerBenchmarks()+computeImpliedValue(): ` : '⚠ Drift: '}${fmtUsd(ver.implied_value_usd)} matches board.json`),
-      tx('div', 'verify-line', `${HOLDOUT_MATCHES ? '✓' : '⚠'} backtestHoldout() LOO (n=${HOLDOUT.n}): median err ×${HOLDOUT.full_geo_med_err.toFixed(2)} · bias ${HOLDOUT.full_med_bias.toFixed(2)}× · ablation ${HOLDOUT.terms_improved}/${HOLDOUT.terms_total} terms improve (${HOLDOUT_MATCHES ? 'matches data.js' : 'drift'})`),
+      tx('div', 'verify-line', `${HOLDOUT_MATCHES ? '✓' : '⚠'} backtestHoldout() LOO (n=${HOLDOUT.n}): err ×${HOLDOUT.full_geo_med_err.toFixed(2)} · bias ${HOLDOUT.full_med_bias.toFixed(2)}× · ${HOLDOUT.terms_improved}/${HOLDOUT.terms_total} terms (${HOLDOUT_MATCHES ? 'matches' : 'drift'})`),
     ),
     blk('Farm Playbook & Total Ledger', `${row.strategy_tag} · ${cfg.airdrop_alloc_pct}% alloc`,
       div('farm-strip', [
@@ -496,6 +499,8 @@ function openProtocolDetail(slug) {
         ['Est. Cost', `~$${lg.est_total_cost_usd}`, `$${lg.est_gas_usd} gas + $${lg.est_fees_usd} fee`],
         ['Return Band', `${fmtDollar(lg.return_low_usd)}–${fmtDollar(lg.return_high_usd)}`, `Base ${fmtDollar(lg.return_base_usd)} (net ${lg.net_base_usd === 'SKIP' ? 'SKIP' : `${lg.net_base_usd >= 0 ? '+' : ''}${fmtDollar(lg.net_base_usd)}`})`],
         ['Payback', `${plan.hold}d · ${lg.cost_coverage.toFixed(1)}x`, lg.cost_coverage >= 1 ? 'Cost covered' : `Scale >=$${lg.breakeven_capital_usd}`],
+        ['Net / hour', lg.net_per_hour_usd == null ? 'SKIP' : `$${lg.net_per_hour_usd.toFixed(2)}/h`, `${lg.hands_on_min}m`],
+        ['Excess vs T-bill', lg.net_excess_usd == null ? 'SKIP' : `${lg.net_excess_usd >= 0 ? '+' : ''}${fmtDollar(lg.net_excess_usd)}`, `5% APY* × ${plan.hold}d`],
       ].map((x) => box('kv', x))),
       el('ol', { class: 'step-list' }, plan.steps.map((st, idx) => el('li', { class: 'step-item' },
         div('step-top', tx('span', 'step-phase', `${idx + 1} · ${st.phase}`), tx('span', 'step-action', st.action)),
@@ -505,7 +510,7 @@ function openProtocolDetail(slug) {
     ),
     blk('Risks & Caveat', null,
       el('ul', { class: 'risk-list' }, (row.risk_flags || []).map((f) => tx('li', null, `• ${f}`))),
-      tx('p', 'caveat', `DefiLlama records no token for ${row.name} (${DATA.as_of}); not proof none exists. Implied values & return bands are model estimates, not advice.`),
+      tx('p', 'caveat', `DefiLlama records no token for ${row.name} (${DATA.as_of}); not proof none exists. Implied values & return bands are model estimates, not advice. *T-bill hurdle: flat 5% APY assumption, not a live rate.`),
     ),
   );
   if (typeof dialog.showModal === 'function') { if (!dialog.open) dialog.showModal(); } else dialog.setAttribute('open', '');
